@@ -1,0 +1,180 @@
+# Copyright (c) 2026 PZY. All Rights Reserved.
+name: Build PZY SFX 1.3.4
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'PZY_SFX_1.3.4_Source.zip'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pzy-sfx-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Validate and build Fabric 1.21.1 mod
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Extract source archive safely
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path, PurePosixPath
+          from zipfile import ZipFile
+          import stat
+
+          archive = Path('PZY_SFX_1.3.4_Source.zip')
+          if not archive.is_file() or archive.stat().st_size == 0:
+              raise SystemExit('PZY_SFX_1.3.4_Source.zip is missing or empty')
+
+          project = Path('project')
+          project.mkdir(parents=True, exist_ok=True)
+          with ZipFile(archive) as source:
+              bad = source.testzip()
+              if bad:
+                  raise SystemExit(f'Corrupt ZIP entry: {bad}')
+              for info in source.infolist():
+                  name = PurePosixPath(info.filename)
+                  if name.is_absolute() or '..' in name.parts:
+                      raise SystemExit(f'Unsafe ZIP path: {info.filename}')
+                  mode = (info.external_attr >> 16) & 0o170000
+                  if mode == stat.S_IFLNK:
+                      raise SystemExit(f'Symbolic links are not allowed: {info.filename}')
+              source.extractall(project)
+          PY
+
+      - name: Validate source, config, mixins, audio and PZY metadata
+        run: python project/tools/validate_source.py
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle 8.14.3 and restore dependency cache
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.14.3'
+          cache-provider: basic
+
+      - name: Configure Maven Central mirrors and Fabric repositories
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/00-pzy-repositories.gradle" <<'GRADLE'
+          def addCentralMirrors = { repos ->
+              repos.maven {
+                  name = 'googleMavenCentralAsia'
+                  url = uri('https://maven-central-asia.storage-download.googleapis.com/maven2/')
+              }
+              repos.maven {
+                  name = 'googleMavenCentralGlobal'
+                  url = uri('https://maven-central.storage-download.googleapis.com/maven2/')
+              }
+              repos.maven {
+                  name = 'mavenCentralRepo1Fallback'
+                  url = uri('https://repo1.maven.org/maven2/')
+              }
+          }
+
+          settingsEvaluated { settings ->
+              def pluginRepos = settings.pluginManagement.repositories
+              pluginRepos.clear()
+              addCentralMirrors(pluginRepos)
+              pluginRepos.maven {
+                  name = 'fabricMaven'
+                  url = uri('https://maven.fabricmc.net/')
+              }
+              pluginRepos.mavenCentral()
+              pluginRepos.gradlePluginPortal()
+          }
+
+          allprojects {
+              buildscript.repositories {
+                  addCentralMirrors(delegate)
+                  maven {
+                      name = 'fabricBuildscriptMaven'
+                      url = uri('https://maven.fabricmc.net/')
+                  }
+                  mavenCentral()
+              }
+              repositories {
+                  maven {
+                      name = 'fabricProjectMaven'
+                      url = uri('https://maven.fabricmc.net/')
+                  }
+                  addCentralMirrors(delegate)
+                  mavenCentral()
+              }
+          }
+          GRADLE
+
+      - name: Check Maven mirror availability
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact='commons-io/commons-io/2.15.1/commons-io-2.15.1.pom'
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors --retry-delay 2 \
+            "https://maven-central-asia.storage-download.googleapis.com/maven2/${artifact}" \
+            --output /dev/null
+          echo 'Asia-Pacific Maven Central mirror is reachable.'
+
+      - name: Build PZY SFX (retry transient repository failures only)
+        shell: bash
+        run: |
+          set -uo pipefail
+          for attempt in 1 2 3; do
+            log_file="$RUNNER_TEMP/pzy-gradle-build-attempt-${attempt}.log"
+            echo "Gradle build attempt ${attempt}/3"
+            set +e
+            gradle --no-daemon --console=plain --stacktrace -p project clean build 2>&1 | tee "$log_file"
+            status=${PIPESTATUS[0]}
+            set -e
+            if [ "$status" -eq 0 ]; then
+              echo "Build succeeded on attempt ${attempt}."
+              exit 0
+            fi
+            if ! grep -Eiq '429|Too Many Requests|HTTP[^0-9]*5[0-9][0-9]|timed out|Connection reset|Temporary failure|Could not GET|Could not HEAD' "$log_file"; then
+              echo 'Build failed for a non-transient reason; stopping without retry.'
+              exit "$status"
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo 'Transient repository/network failure remained after 3 attempts.'
+              exit "$status"
+            fi
+            delay=$((attempt * 20))
+            echo "Temporary repository/network failure detected; retrying in ${delay}s..."
+            sleep "$delay"
+          done
+
+      - name: Verify installable JAR contents
+        run: python project/tools/verify_jar.py project/build/libs/pzy-sfx-1.3.4.jar
+
+      - name: Upload installable JAR
+        uses: actions/upload-artifact@v7
+        with:
+          name: PZY-SFX-1.3.4-Fabric-1.21.1
+          path: project/build/libs/pzy-sfx-1.3.4.jar
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Gradle diagnostic logs when a step fails
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: PZY-SFX-Gradle-Diagnostics
+          path: ${{ runner.temp }}/pzy-gradle-build-attempt-*.log
+          if-no-files-found: ignore
+          retention-days: 7
